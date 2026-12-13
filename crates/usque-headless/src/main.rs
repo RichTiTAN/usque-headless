@@ -2,7 +2,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, ValueEnum};
@@ -10,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use usque_core::{
     ConsumerRegistrationClient, DnsMode, EndpointPin, EndpointSelection, FrontendSettings,
-    IdentityProvider, IpPolicy, MasqueKeyPair, OperatingMode, Profile, RegistrationOptions,
-    TransportPolicy, WarpIdentity,
+    IdentityProvider, IpPolicy, MAX_MASQUE_CONNECTIONS, MasqueKeyPair, OperatingMode, Profile,
+    RegistrationOptions, TransportPolicy, WarpIdentity,
 };
-use usque_transport::{MasqueTlsIdentity, Socks5Runtime};
+use usque_transport::{
+    DirectEgressLease, MasqueTlsIdentity, PhysicalSocketPurpose, PreparedTcpSocket, Socks5Runtime,
+    SocketHandle, SocketProtector,
+};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MasqueMode {
@@ -38,10 +43,16 @@ struct Args {
     masque: MasqueMode,
     #[arg(long, default_value = "127.0.0.1:1080")]
     bind: SocketAddr,
-    #[arg(long)]
-    sni: Option<String>,
+    #[arg(long, default_value = "speed.cloudflare.com")]
+    sni: String,
     #[arg(long)]
     endpoint: Option<SocketAddr>,
+    /// Bind every MASQUE endpoint socket to this local adapter address.
+    #[arg(long)]
+    bind_ip: Option<IpAddr>,
+    /// Parallel MASQUE connections multiplexed by the engine (1-8).
+    #[arg(long, default_value_t = 1)]
+    connections: u8,
     #[arg(long, value_enum, default_value_t = FamilyMode::Auto)]
     family: FamilyMode,
     #[arg(long, default_value_t = 1280)]
@@ -140,9 +151,8 @@ fn build_profile(args: &Args) -> Result<Profile, Box<dyn std::error::Error>> {
     profile.proxy.socks5_listeners = vec![args.bind];
     profile.proxy.http_listeners = Vec::new();
     profile.proxy.system_proxy = false;
-    if let Some(sni) = &args.sni {
-        profile.endpoint.sni = sni.clone();
-    }
+    profile.masque_connections = args.connections.clamp(1, MAX_MASQUE_CONNECTIONS);
+    profile.endpoint.sni = args.sni.trim().to_string();
     if let Some(endpoint) = args.endpoint {
         match endpoint.ip() {
             IpAddr::V4(address) => profile.endpoint.ipv4 = address,
@@ -153,6 +163,68 @@ fn build_profile(args: &Args) -> Result<Profile, Box<dyn std::error::Error>> {
     }
     profile.validate()?;
     Ok(profile)
+}
+
+/// Binds every endpoint socket to the selected physical adapter so the MASQUE
+/// transport cannot leave through the default route. The loopback SOCKS
+/// listeners are bound separately and are not affected.
+struct EndpointSocketBinder {
+    source: Option<IpAddr>,
+}
+
+impl EndpointSocketBinder {
+    fn local_for(&self, remote: SocketAddr) -> Option<SocketAddr> {
+        let source = self.source?;
+        (remote.is_ipv4() == source.is_ipv4()).then(|| SocketAddr::new(source, 0))
+    }
+}
+
+#[async_trait]
+impl SocketProtector for EndpointSocketBinder {
+    fn protect(&self, _socket: SocketHandle) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn prepare_tcp(
+        &self,
+        remote: SocketAddr,
+        _purpose: PhysicalSocketPurpose,
+        generation: u64,
+    ) -> Result<(PreparedTcpSocket, DirectEgressLease), String> {
+        let socket = if remote.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .map_err(|error| error.to_string())?;
+        if let Some(local) = self.local_for(remote) {
+            socket.bind(local).map_err(|error| error.to_string())?;
+        }
+        Ok((
+            PreparedTcpSocket::Unconnected(socket),
+            DirectEgressLease::for_generation(generation),
+        ))
+    }
+
+    async fn prepare_udp(
+        &self,
+        remote: SocketAddr,
+        _purpose: PhysicalSocketPurpose,
+        generation: u64,
+    ) -> Result<(std::net::UdpSocket, DirectEgressLease), String> {
+        let local = self.local_for(remote).unwrap_or_else(|| {
+            if remote.is_ipv4() {
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            } else {
+                SocketAddr::from(([0u16; 8], 0))
+            }
+        });
+        let socket = std::net::UdpSocket::bind(local).map_err(|error| error.to_string())?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        Ok((socket, DirectEgressLease::for_generation(generation)))
+    }
 }
 
 #[tokio::main]
@@ -179,8 +251,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let profile = build_profile(&args)?;
     let tls_identity = MasqueTlsIdentity::from_warp_identity(&identity)?;
-    let mut runtime = Socks5Runtime::start(&profile, tls_identity).await?;
-    println!("socks5 server listening on {}", args.bind);
+    if let Some(ip) = args.bind_ip {
+        println!("binding MASQUE endpoint sockets to {ip}");
+    }
+    let binder = Arc::new(EndpointSocketBinder {
+        source: args.bind_ip,
+    });
+    let mut runtime =
+        Socks5Runtime::start_with_protector(&profile, tls_identity, binder).await?;
+    println!(
+        "socks5 server listening on {} (connections {})",
+        args.bind, profile.masque_connections
+    );
     println!("tunnel validated");
     tokio::signal::ctrl_c().await?;
     runtime.shutdown().await;
