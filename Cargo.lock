@@ -3151,6 +3151,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "usque-headless"
+version = "0.4.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "usque-core",
+ "usque-transport",
+ "uuid",
+]
+
+[[package]]
 name = "usque-ipc"
 version = "0.4.0"
 dependencies = [

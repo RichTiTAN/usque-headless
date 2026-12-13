@@ -21,6 +21,7 @@ members = [
     "crates/usque-transport",
     "crates/usque-update",
     "crates/usque-uninstall",
+    "crates/usque-headless",
 ]
 default-members = [
     "crates/usque-agent",
@@ -36,6 +37,7 @@ default-members = [
     "crates/usque-transport",
     "crates/usque-update",
     "crates/usque-uninstall",
+    "crates/usque-headless",
 ]
 
 [workspace.package]
