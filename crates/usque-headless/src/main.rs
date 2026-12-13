@@ -43,7 +43,7 @@ struct Args {
     masque: MasqueMode,
     #[arg(long, default_value = "127.0.0.1:1080")]
     bind: SocketAddr,
-    #[arg(long, default_value = "speed.cloudflare.com")]
+    #[arg(long, default_value = "chatgpt.com")]
     sni: String,
     #[arg(long)]
     endpoint: Option<SocketAddr>,
