@@ -1,6 +1,6 @@
 // usque-headless: engine-only WARP MASQUE SOCKS5 for CrimsonX.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ struct Args {
     endpoint: Option<SocketAddr>,
     /// Bind every MASQUE endpoint socket to this local adapter address.
     #[arg(long)]
-    bind_ip: Option<IpAddr>,
+    bind_ip: Vec<IpAddr>,
     /// Parallel MASQUE connections multiplexed by the engine (1-8).
     #[arg(long, default_value_t = 1)]
     connections: u8,
@@ -169,13 +169,50 @@ fn build_profile(args: &Args) -> Result<Profile, Box<dyn std::error::Error>> {
 /// transport cannot leave through the default route. The loopback SOCKS
 /// listeners are bound separately and are not affected.
 struct EndpointSocketBinder {
-    source: Option<IpAddr>,
+    v4: Option<Ipv4Addr>,
+    v6: Option<Ipv6Addr>,
 }
 
 impl EndpointSocketBinder {
-    fn local_for(&self, remote: SocketAddr) -> Option<SocketAddr> {
-        let source = self.source?;
-        (remote.is_ipv4() == source.is_ipv4()).then(|| SocketAddr::new(source, 0))
+    fn new(sources: &[IpAddr]) -> Self {
+        let mut v4 = None;
+        let mut v6 = None;
+        for source in sources {
+            match source {
+                IpAddr::V4(address) => v4 = Some(*address),
+                IpAddr::V6(address) => v6 = Some(*address),
+            }
+        }
+        Self { v4, v6 }
+    }
+
+    fn bound(&self) -> bool {
+        self.v4.is_some() || self.v6.is_some()
+    }
+
+    fn source_for(&self, remote: SocketAddr) -> Option<IpAddr> {
+        if remote.is_ipv4() {
+            self.v4.map(IpAddr::V4)
+        } else {
+            self.v6.map(IpAddr::V6)
+        }
+    }
+
+    fn local_for(&self, remote: SocketAddr) -> Result<Option<SocketAddr>, String> {
+        if !self.bound() {
+            return Ok(None);
+        }
+        ok_or_unbound(remote, self.source_for(remote))
+    }
+}
+
+fn ok_or_unbound(remote: SocketAddr, source: Option<IpAddr>) -> Result<Option<SocketAddr>, String> {
+    match source {
+        Some(address) => Ok(Some(SocketAddr::new(address, 0))),
+        None => Err(format!(
+            "ADAPTER_FAMILY_UNAVAILABLE: no bound {} address for {remote}",
+            if remote.is_ipv4() { "IPv4" } else { "IPv6" }
+        )),
     }
 }
 
@@ -197,7 +234,7 @@ impl SocketProtector for EndpointSocketBinder {
             tokio::net::TcpSocket::new_v6()
         }
         .map_err(|error| error.to_string())?;
-        if let Some(local) = self.local_for(remote) {
+        if let Some(local) = self.local_for(remote)? {
             socket.bind(local).map_err(|error| error.to_string())?;
         }
         Ok((
@@ -212,18 +249,20 @@ impl SocketProtector for EndpointSocketBinder {
         _purpose: PhysicalSocketPurpose,
         generation: u64,
     ) -> Result<(std::net::UdpSocket, DirectEgressLease), String> {
-        let local = self.local_for(remote).unwrap_or_else(|| {
-            if remote.is_ipv4() {
-                SocketAddr::from(([0, 0, 0, 0], 0))
-            } else {
-                SocketAddr::from(([0u16; 8], 0))
-            }
-        });
+        let local = match self.local_for(remote)? {
+            Some(local) => local,
+            None if remote.is_ipv4() => SocketAddr::from(([0, 0, 0, 0], 0)),
+            None => SocketAddr::from(([0u16; 8], 0)),
+        };
         let socket = std::net::UdpSocket::bind(local).map_err(|error| error.to_string())?;
         socket
             .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
         Ok((socket, DirectEgressLease::for_generation(generation)))
+    }
+
+    fn endpoint_family_available(&self, endpoint: SocketAddr) -> Option<bool> {
+        self.bound().then(|| self.source_for(endpoint).is_some())
     }
 }
 
@@ -251,12 +290,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let profile = build_profile(&args)?;
     let tls_identity = MasqueTlsIdentity::from_warp_identity(&identity)?;
-    if let Some(ip) = args.bind_ip {
-        println!("binding MASQUE endpoint sockets to {ip}");
+    let binder = Arc::new(EndpointSocketBinder::new(&args.bind_ip));
+    if binder.bound() {
+        let mut sources = Vec::with_capacity(2);
+        if let Some(address) = binder.v4 {
+            sources.push(address.to_string());
+        }
+        if let Some(address) = binder.v6 {
+            sources.push(address.to_string());
+        }
+        println!(
+            "binding MASQUE endpoint sockets to {}",
+            sources.join(", ")
+        );
     }
-    let binder = Arc::new(EndpointSocketBinder {
-        source: args.bind_ip,
-    });
     let mut runtime =
         Socks5Runtime::start_with_protector(&profile, tls_identity, binder).await?;
     println!(
@@ -267,4 +314,92 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokio::signal::ctrl_c().await?;
     runtime.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    fn v6(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    fn remote4() -> SocketAddr {
+        "162.159.199.1:443".parse().unwrap()
+    }
+
+    fn remote6() -> SocketAddr {
+        "[2606:4700:103::1]:443".parse().unwrap()
+    }
+
+    #[test]
+    fn leaves_both_families_on_the_default_route_without_a_pick() {
+        let binder = EndpointSocketBinder::new(&[]);
+        assert!(!binder.bound());
+        assert_eq!(binder.local_for(remote4()), Ok(None));
+        assert_eq!(binder.local_for(remote6()), Ok(None));
+        assert_eq!(binder.endpoint_family_available(remote4()), None);
+        assert_eq!(binder.endpoint_family_available(remote6()), None);
+    }
+
+    #[test]
+    fn binds_only_the_matching_family() {
+        let binder = EndpointSocketBinder::new(&[v4("192.0.2.10")]);
+        assert_eq!(
+            binder.local_for(remote4()),
+            Ok(Some("192.0.2.10:0".parse().unwrap()))
+        );
+        assert!(binder.local_for(remote6()).is_err());
+        assert_eq!(binder.endpoint_family_available(remote4()), Some(true));
+        assert_eq!(binder.endpoint_family_available(remote6()), Some(false));
+    }
+
+    #[test]
+    fn binds_both_stacks_when_both_addresses_are_given() {
+        let binder = EndpointSocketBinder::new(&[v4("192.0.2.10"), v6("2001:db8::10")]);
+        assert_eq!(
+            binder.local_for(remote4()),
+            Ok(Some("192.0.2.10:0".parse().unwrap()))
+        );
+        assert_eq!(
+            binder.local_for(remote6()),
+            Ok(Some("[2001:db8::10]:0".parse().unwrap()))
+        );
+        assert_eq!(binder.endpoint_family_available(remote4()), Some(true));
+        assert_eq!(binder.endpoint_family_available(remote6()), Some(true));
+    }
+
+    #[tokio::test]
+    async fn refuses_unbound_family_sockets() {
+        let binder = EndpointSocketBinder::new(&[v4("127.0.0.1")]);
+        let local4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let local6: SocketAddr = "[::1]:443".parse().unwrap();
+        let (socket, _lease) = binder
+            .prepare_udp(local4, PhysicalSocketPurpose::Masque, 0)
+            .await
+            .unwrap();
+        assert_eq!(socket.local_addr().unwrap().ip(), v4("127.0.0.1"));
+        assert!(
+            binder
+                .prepare_udp(local6, PhysicalSocketPurpose::Masque, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            binder
+                .prepare_tcp(local6, PhysicalSocketPurpose::Masque, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            binder
+                .prepare_tcp(local4, PhysicalSocketPurpose::Masque, 0)
+                .await
+                .is_ok()
+        );
+    }
 }
